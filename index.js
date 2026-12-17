@@ -1,10 +1,10 @@
-// Passerelle d'annotations MCP pour MyPsy.Online (v5 : patch aussi les flux SSE des canaux GET)
+// Passerelle d'annotations MCP pour MyPsy.Online (v6 : parseur d'evenements SSE complet)
 // Reverse-proxy minimal devant le MCP Server Trigger de n8n :
 // injecte les annotations MCP (readOnlyHint, openWorldHint, destructiveHint)
 // dans les réponses tools/list. Tout le reste transite sans modification.
-// Découverte v5 : n8n renvoie les réponses JSON-RPC (dont tools/list) sur le canal
-// de notifications GET du HTTP streamable, pas sur la réponse du POST.
-// Les deux types de flux sont donc patchés à la volée.
+// v6 : les evenements SSE sont buffers jusqu'a leur ligne vide de fin,
+// les lignes data: sont recollees (le JSON peut etre etale sur plusieurs lignes),
+// patchees, puis re-emises. Chaque evenement data est journalise (parse OK ou non).
 const http = require('http');
 const { Readable } = require('stream');
 
@@ -17,7 +17,7 @@ const ANNOTATIONS = {
   chercher_creneaux: { readOnlyHint: true, openWorldHint: false, destructiveHint: false, idempotentHint: true },
 };
 
-const TAG = 'v5';
+const TAG = 'v6';
 
 function patchPayload(obj) {
   if (obj && obj.result && Array.isArray(obj.result.tools)) {
@@ -38,25 +38,37 @@ function patchJsonText(text) {
   }
 }
 
-// methode : 'tools/list' pour les POST concernes, '*' pour les canaux GET (on patche tout, sans bruit)
-function patchDataLine(line, methode) {
-  const m = line.match(/^data:(.*)$/);
-  if (!m) return line;
+// Traite un evenement SSE complet (ses lignes, chacune terminee par \n, sans la ligne vide finale).
+// Retourne le texte a emettre, se terminant par la ligne vide de fin d'evenement.
+function traiteEvenement(block, methode) {
+  const lignes = block.split('\n');
+  const dataLines = [];
+  const autres = [];
+  for (const l of lignes) {
+    if (l.length === 0) continue;
+    if (/^data:/.test(l)) dataLines.push(l); else autres.push(l);
+  }
+  if (dataLines.length === 0) return block + '\n'; // ping/commentaire : tel quel
+  const brut = dataLines.map(l => l.replace(/^data:\s?/, '')).join('\n');
   try {
-    const obj = JSON.parse(m[1].trim());
+    const obj = JSON.parse(brut);
     const patched = patchPayload(obj);
     const aDesOutils = patched && patched.result && Array.isArray(patched.result.tools) && patched.result.tools.length > 0;
     if (aDesOutils) {
       const noms = patched.result.tools.map(t => t.name).join(',');
       const avecAnn = JSON.stringify(patched).includes('"annotations"');
-      console.log('[' + TAG + '] SSE data (' + methode + ') : ' + patched.result.tools.length + ' outils [' + noms + '] annotations presentes: ' + avecAnn);
+      console.log('[' + TAG + '] EVENEMENT SSE (' + methode + ') : ' + patched.result.tools.length + ' outils [' + noms + '] annotations presentes: ' + avecAnn);
+    } else {
+      const extrait = brut.length > 60 ? brut.slice(0, 60) + '...' : brut;
+      console.log('[' + TAG + '] evenement SSE (' + methode + ') sans outils : ' + extrait);
     }
-    return 'data: ' + JSON.stringify(patched) + '\n';
+    let out = '';
+    for (const l of autres) out += l + '\n';
+    out += 'data: ' + JSON.stringify(patched) + '\n\n';
+    return out;
   } catch (e) {
-    if (methode === 'tools/list') {
-      console.log('[' + TAG + '] SSE ligne data non-JSON (tools/list) : ' + line.slice(0, 150));
-    }
-    return line;
+    console.log('[' + TAG + '] SSE data non-JSON (' + methode + ') : ' + brut.slice(0, 100));
+    return block + '\n';
   }
 }
 
@@ -85,7 +97,7 @@ async function readBody(req) {
   return Buffer.concat(chunks);
 }
 
-// Pump SSE commun aux POST (methode explicite) et aux canaux GET ('*')
+// Pump SSE : bufferise jusqu'au separateur d'evenement (ligne vide), traite, emet.
 async function pumpSse(upstream, res, methode) {
   res.writeHead(upstream.status, copyHeaders(upstream));
   const reader = upstream.body.getReader();
@@ -100,18 +112,17 @@ async function pumpSse(upstream, res, methode) {
     }
     buf += decoder.decode(value, { stream: true });
     let out = '';
-    let nl;
-    while ((nl = buf.indexOf('\n')) >= 0) {
-      const line = buf.slice(0, nl + 1);
-      buf = buf.slice(nl + 1);
-      out += /^data:/.test(line) ? patchDataLine(line, methode) : line;
+    let sep;
+    while ((sep = buf.indexOf('\n\n')) >= 0) {
+      const block = buf.slice(0, sep + 1);
+      buf = buf.slice(sep + 2);
+      out += traiteEvenement(block, methode);
     }
     if (out) res.write(out);
   }
 }
 
 const server = http.createServer(async (req, res) => {
-  // Toujours viser l'endpoint MCP réel de n8n : Coolify peut avoir retiré le préfixe.
   const q = req.url.indexOf('?') >= 0 ? req.url.slice(req.url.indexOf('?')) : '';
   const url = N8N_BASE + N8N_MCP_PATH + q;
   const debut = Date.now();
@@ -122,7 +133,6 @@ const server = http.createServer(async (req, res) => {
       const upstream = await fetch(url, { method: req.method, headers: cleanHeaders(req.headers) });
       const ct = upstream.headers.get('content-type') || '';
       if (ct.includes('text/event-stream')) {
-        // Canal de notifications GET : les réponses JSON-RPC y transitent aussi — on patche
         pumpSse(upstream, res, '*').catch(() => res.end());
       } else {
         res.writeHead(upstream.status, copyHeaders(upstream));
