@@ -2,9 +2,10 @@
 // Reverse-proxy minimal devant le MCP Server Trigger de n8n :
 // injecte les annotations MCP (readOnlyHint, openWorldHint, destructiveHint)
 // dans les réponses tools/list. Tout le reste transite sans modification.
-// L'URL publique reste https://n8n-pilot.mypsy.online/mcp/5fc0c7b0-1f9b-4743-abd0-971ca7e79348
+// L'URL publique reste https://n8n-pilot.mypyche... (voir N8N_MCP_PATH ci-dessous)
 // NB : Coolify retire le préfixe de chemin (stripprefix) avant d'atteindre ce proxy ;
 // on reconstruit donc systématiquement le vrai chemin de l'endpoint MCP de n8n.
+// Traçabilité : entête x-mcp-passerelle sur toutes les réponses + log de chaque requête.
 const http = require('http');
 const { Readable } = require('stream');
 
@@ -16,6 +17,8 @@ const ANNOTATIONS = {
   lister_praticiens: { readOnlyHint: true, openWorldHint: false, destructiveHint: false, idempotentHint: true },
   chercher_creneaux: { readOnlyHint: true, openWorldHint: false, destructiveHint: false, idempotentHint: true },
 };
+
+const TAG = 'v3';
 
 function patchPayload(obj) {
   if (obj && obj.result && Array.isArray(obj.result.tools)) {
@@ -61,6 +64,7 @@ function copyHeaders(upstream) {
     if (['content-length', 'transfer-encoding', 'content-encoding', 'keep-alive', 'connection'].includes(k)) return;
     h[k] = v;
   });
+  h['x-mcp-passerelle'] = TAG;
   return h;
 }
 
@@ -74,10 +78,12 @@ const server = http.createServer(async (req, res) => {
   // Toujours viser l'endpoint MCP réel de n8n : Coolify peut avoir retiré le préfixe.
   const q = req.url.indexOf('?') >= 0 ? req.url.slice(req.url.indexOf('?')) : '';
   const url = N8N_BASE + N8N_MCP_PATH + q;
+  const debut = Date.now();
 
   try {
     // Notifications GET et fermetures DELETE : tuyau direct (aucune annotation à jouer)
     if (req.method !== 'POST') {
+      console.log('[' + TAG + '] ' + req.method + ' ' + req.url + ' -> n8n');
       const upstream = await fetch(url, { method: req.method, headers: cleanHeaders(req.headers) });
       res.writeHead(upstream.status, copyHeaders(upstream));
       Readable.fromWeb(upstream.body).pipe(res);
@@ -90,6 +96,9 @@ const server = http.createServer(async (req, res) => {
 
     const upstream = await fetch(url, { method: 'POST', headers, body: body.length ? body : undefined });
     const ct = upstream.headers.get('content-type') || '';
+    let methode = '?';
+    try { const j = JSON.parse(body.toString()); methode = j.method || '?'; } catch {}
+    console.log('[' + TAG + '] POST ' + req.url + ' (' + methode + ') -> n8n ' + upstream.status + ' ' + ct + ' en ' + (Date.now() - debut) + 'ms');
 
     if (ct.includes('text/event-stream')) {
       // Réponse SSE : on transforme chaque ligne data: à la volée, sans tamponner la connexion
@@ -127,8 +136,12 @@ const server = http.createServer(async (req, res) => {
     h['content-length'] = String(Buffer.byteLength(patched));
     res.writeHead(upstream.status, h);
     res.end(patched);
+    if (methode === 'tools/list') {
+      console.log('[' + TAG + '] tools/list servi, annotations injectees: ' + (patched !== text ? 'OUI' : 'rien a injecter'));
+    }
   } catch (err) {
-    res.writeHead(502, { 'content-type': 'application/json' });
+    console.log('[' + TAG + '] ERREUR ' + req.method + ' ' + req.url + ' : ' + String((err && err.message) || err));
+    res.writeHead(502, { 'content-type': 'application/json', 'x-mcp-passerelle': TAG });
     res.end(
       JSON.stringify({
         jsonrpc: '2.0',
@@ -138,4 +151,4 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
-server.listen(PORT, () => console.log('Passerelle annotations MCP active sur le port ' + PORT + ' vers ' + N8N_BASE + N8N_MCP_PATH));
+server.listen(PORT, () => console.log('[' + TAG + '] Passerelle annotations MCP active sur le port ' + PORT + ' vers ' + N8N_BASE + N8N_MCP_PATH));
