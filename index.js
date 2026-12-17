@@ -1,9 +1,10 @@
-// Passerelle d'annotations MCP pour MyPsy.Online (v4 : journalisation SSE pour diagnostic)
+// Passerelle d'annotations MCP pour MyPsy.Online (v5 : patch aussi les flux SSE des canaux GET)
 // Reverse-proxy minimal devant le MCP Server Trigger de n8n :
 // injecte les annotations MCP (readOnlyHint, openWorldHint, destructiveHint)
 // dans les réponses tools/list. Tout le reste transite sans modification.
-// NB : Coolify retire le préfixe de chemin (stripprefix) avant d'atteindre ce proxy ;
-// on reconstruit donc systématiquement le vrai chemin de l'endpoint MCP de n8n.
+// Découverte v5 : n8n renvoie les réponses JSON-RPC (dont tools/list) sur le canal
+// de notifications GET du HTTP streamable, pas sur la réponse du POST.
+// Les deux types de flux sont donc patchés à la volée.
 const http = require('http');
 const { Readable } = require('stream');
 
@@ -16,7 +17,7 @@ const ANNOTATIONS = {
   chercher_creneaux: { readOnlyHint: true, openWorldHint: false, destructiveHint: false, idempotentHint: true },
 };
 
-const TAG = 'v4';
+const TAG = 'v5';
 
 function patchPayload(obj) {
   if (obj && obj.result && Array.isArray(obj.result.tools)) {
@@ -37,17 +38,18 @@ function patchJsonText(text) {
   }
 }
 
+// methode : 'tools/list' pour les POST concernes, '*' pour les canaux GET (on patche tout, sans bruit)
 function patchDataLine(line, methode) {
   const m = line.match(/^data:(.*)$/);
   if (!m) return line;
   try {
     const obj = JSON.parse(m[1].trim());
     const patched = patchPayload(obj);
-    if (methode === 'tools/list') {
-      const nb = patched && patched.result && Array.isArray(patched.result.tools) ? patched.result.tools.length : 0;
-      const noms = patched && patched.result && Array.isArray(patched.result.tools) ? patched.result.tools.map(t => t.name).join(',') : '-';
+    const aDesOutils = patched && patched.result && Array.isArray(patched.result.tools) && patched.result.tools.length > 0;
+    if (aDesOutils) {
+      const noms = patched.result.tools.map(t => t.name).join(',');
       const avecAnn = JSON.stringify(patched).includes('"annotations"');
-      console.log('[' + TAG + '] SSE tools/list : ' + nb + ' outils [' + noms + '] annotations presentes: ' + avecAnn);
+      console.log('[' + TAG + '] SSE data (' + methode + ') : ' + patched.result.tools.length + ' outils [' + noms + '] annotations presentes: ' + avecAnn);
     }
     return 'data: ' + JSON.stringify(patched) + '\n';
   } catch (e) {
@@ -83,6 +85,31 @@ async function readBody(req) {
   return Buffer.concat(chunks);
 }
 
+// Pump SSE commun aux POST (methode explicite) et aux canaux GET ('*')
+async function pumpSse(upstream, res, methode) {
+  res.writeHead(upstream.status, copyHeaders(upstream));
+  const reader = upstream.body.getReader();
+  const decoder = new TextDecoder();
+  let buf = '';
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) {
+      if (buf) res.write(buf);
+      res.end();
+      return;
+    }
+    buf += decoder.decode(value, { stream: true });
+    let out = '';
+    let nl;
+    while ((nl = buf.indexOf('\n')) >= 0) {
+      const line = buf.slice(0, nl + 1);
+      buf = buf.slice(nl + 1);
+      out += /^data:/.test(line) ? patchDataLine(line, methode) : line;
+    }
+    if (out) res.write(out);
+  }
+}
+
 const server = http.createServer(async (req, res) => {
   // Toujours viser l'endpoint MCP réel de n8n : Coolify peut avoir retiré le préfixe.
   const q = req.url.indexOf('?') >= 0 ? req.url.slice(req.url.indexOf('?')) : '';
@@ -93,8 +120,14 @@ const server = http.createServer(async (req, res) => {
     if (req.method !== 'POST') {
       console.log('[' + TAG + '] ' + req.method + ' ' + req.url + ' -> n8n');
       const upstream = await fetch(url, { method: req.method, headers: cleanHeaders(req.headers) });
-      res.writeHead(upstream.status, copyHeaders(upstream));
-      Readable.fromWeb(upstream.body).pipe(res);
+      const ct = upstream.headers.get('content-type') || '';
+      if (ct.includes('text/event-stream')) {
+        // Canal de notifications GET : les réponses JSON-RPC y transitent aussi — on patche
+        pumpSse(upstream, res, '*').catch(() => res.end());
+      } else {
+        res.writeHead(upstream.status, copyHeaders(upstream));
+        Readable.fromWeb(upstream.body).pipe(res);
+      }
       return;
     }
 
@@ -109,30 +142,7 @@ const server = http.createServer(async (req, res) => {
     console.log('[' + TAG + '] POST ' + req.url + ' (' + methode + ') -> n8n ' + upstream.status + ' ' + ct + ' en ' + (Date.now() - debut) + 'ms');
 
     if (ct.includes('text/event-stream')) {
-      res.writeHead(upstream.status, copyHeaders(upstream));
-      const reader = upstream.body.getReader();
-      const decoder = new TextDecoder();
-      let buf = '';
-      const pump = async () => {
-        for (;;) {
-          const { done, value } = await reader.read();
-          if (done) {
-            if (buf) res.write(buf);
-            res.end();
-            return;
-          }
-          buf += decoder.decode(value, { stream: true });
-          let out = '';
-          let nl;
-          while ((nl = buf.indexOf('\n')) >= 0) {
-            const line = buf.slice(0, nl + 1);
-            buf = buf.slice(nl + 1);
-            out += /^data:/.test(line) ? patchDataLine(line, methode) : line;
-          }
-          if (out) res.write(out);
-        }
-      };
-      pump().catch(() => res.end());
+      pumpSse(upstream, res, methode).catch(() => res.end());
       return;
     }
 
