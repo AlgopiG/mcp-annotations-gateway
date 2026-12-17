@@ -1,10 +1,10 @@
-// Passerelle d'annotations MCP pour MyPsy.Online (v6 : parseur d'evenements SSE complet)
+// Passerelle d'annotations MCP pour MyPsy.Online (v7 : journalisation apaissee)
 // Reverse-proxy minimal devant le MCP Server Trigger de n8n :
 // injecte les annotations MCP (readOnlyHint, openWorldHint, destructiveHint)
 // dans les réponses tools/list. Tout le reste transite sans modification.
-// v6 : les evenements SSE sont buffers jusqu'a leur ligne vide de fin,
+// v6/v7 : les evenements SSE sont buffers jusqu'a leur ligne vide de fin,
 // les lignes data: sont recollees (le JSON peut etre etale sur plusieurs lignes),
-// patchees, puis re-emises. Chaque evenement data est journalise (parse OK ou non).
+// patchees, puis re-emises. Les reponses tools/list et les erreurs sont journalisees.
 const http = require('http');
 const { Readable } = require('stream');
 
@@ -17,7 +17,7 @@ const ANNOTATIONS = {
   chercher_creneaux: { readOnlyHint: true, openWorldHint: false, destructiveHint: false, idempotentHint: true },
 };
 
-const TAG = 'v6';
+const TAG = 'v7';
 
 function patchPayload(obj) {
   if (obj && obj.result && Array.isArray(obj.result.tools)) {
@@ -38,8 +38,7 @@ function patchJsonText(text) {
   }
 }
 
-// Traite un evenement SSE complet (ses lignes, chacune terminee par \n, sans la ligne vide finale).
-// Retourne le texte a emettre, se terminant par la ligne vide de fin d'evenement.
+// Traite un evenement SSE complet et retourne le texte a emettre (fin de ligne vide comprise).
 function traiteEvenement(block, methode) {
   const lignes = block.split('\n');
   const dataLines = [];
@@ -48,7 +47,7 @@ function traiteEvenement(block, methode) {
     if (l.length === 0) continue;
     if (/^data:/.test(l)) dataLines.push(l); else autres.push(l);
   }
-  if (dataLines.length === 0) return block + '\n'; // ping/commentaire : tel quel
+  if (dataLines.length === 0) return block + '\n';
   const brut = dataLines.map(l => l.replace(/^data:\s?/, '')).join('\n');
   try {
     const obj = JSON.parse(brut);
@@ -57,10 +56,7 @@ function traiteEvenement(block, methode) {
     if (aDesOutils) {
       const noms = patched.result.tools.map(t => t.name).join(',');
       const avecAnn = JSON.stringify(patched).includes('"annotations"');
-      console.log('[' + TAG + '] EVENEMENT SSE (' + methode + ') : ' + patched.result.tools.length + ' outils [' + noms + '] annotations presentes: ' + avecAnn);
-    } else {
-      const extrait = brut.length > 60 ? brut.slice(0, 60) + '...' : brut;
-      console.log('[' + TAG + '] evenement SSE (' + methode + ') sans outils : ' + extrait);
+      console.log('[' + TAG + '] tools/list (' + methode + ') : ' + patched.result.tools.length + ' outils [' + noms + '] annotations: ' + avecAnn);
     }
     let out = '';
     for (const l of autres) out += l + '\n';
@@ -97,7 +93,6 @@ async function readBody(req) {
   return Buffer.concat(chunks);
 }
 
-// Pump SSE : bufferise jusqu'au separateur d'evenement (ligne vide), traite, emet.
 async function pumpSse(upstream, res, methode) {
   res.writeHead(upstream.status, copyHeaders(upstream));
   const reader = upstream.body.getReader();
@@ -129,7 +124,6 @@ const server = http.createServer(async (req, res) => {
 
   try {
     if (req.method !== 'POST') {
-      console.log('[' + TAG + '] ' + req.method + ' ' + req.url + ' -> n8n');
       const upstream = await fetch(url, { method: req.method, headers: cleanHeaders(req.headers) });
       const ct = upstream.headers.get('content-type') || '';
       if (ct.includes('text/event-stream')) {
@@ -162,9 +156,6 @@ const server = http.createServer(async (req, res) => {
     h['content-length'] = String(Buffer.byteLength(patched));
     res.writeHead(upstream.status, h);
     res.end(patched);
-    if (methode === 'tools/list') {
-      console.log('[' + TAG + '] tools/list servi en JSON, annotations injectees: ' + (patched !== text ? 'OUI' : 'rien a injecter'));
-    }
   } catch (err) {
     console.log('[' + TAG + '] ERREUR ' + req.method + ' ' + req.url + ' : ' + String((err && err.message) || err));
     res.writeHead(502, { 'content-type': 'application/json', 'x-mcp-passerelle': TAG });
