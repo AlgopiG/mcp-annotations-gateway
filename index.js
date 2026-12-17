@@ -1,11 +1,9 @@
-// Passerelle d'annotations MCP pour MyPsy.Online
+// Passerelle d'annotations MCP pour MyPsy.Online (v4 : journalisation SSE pour diagnostic)
 // Reverse-proxy minimal devant le MCP Server Trigger de n8n :
 // injecte les annotations MCP (readOnlyHint, openWorldHint, destructiveHint)
 // dans les réponses tools/list. Tout le reste transite sans modification.
-// L'URL publique reste https://n8n-pilot.mypyche... (voir N8N_MCP_PATH ci-dessous)
 // NB : Coolify retire le préfixe de chemin (stripprefix) avant d'atteindre ce proxy ;
 // on reconstruit donc systématiquement le vrai chemin de l'endpoint MCP de n8n.
-// Traçabilité : entête x-mcp-passerelle sur toutes les réponses + log de chaque requête.
 const http = require('http');
 const { Readable } = require('stream');
 
@@ -18,7 +16,7 @@ const ANNOTATIONS = {
   chercher_creneaux: { readOnlyHint: true, openWorldHint: false, destructiveHint: false, idempotentHint: true },
 };
 
-const TAG = 'v3';
+const TAG = 'v4';
 
 function patchPayload(obj) {
   if (obj && obj.result && Array.isArray(obj.result.tools)) {
@@ -39,12 +37,23 @@ function patchJsonText(text) {
   }
 }
 
-function patchDataLine(line) {
+function patchDataLine(line, methode) {
   const m = line.match(/^data:(.*)$/);
   if (!m) return line;
   try {
-    return 'data: ' + JSON.stringify(patchPayload(JSON.parse(m[1].trim()))) + '\n';
-  } catch {
+    const obj = JSON.parse(m[1].trim());
+    const patched = patchPayload(obj);
+    if (methode === 'tools/list') {
+      const nb = patched && patched.result && Array.isArray(patched.result.tools) ? patched.result.tools.length : 0;
+      const noms = patched && patched.result && Array.isArray(patched.result.tools) ? patched.result.tools.map(t => t.name).join(',') : '-';
+      const avecAnn = JSON.stringify(patched).includes('"annotations"');
+      console.log('[' + TAG + '] SSE tools/list : ' + nb + ' outils [' + noms + '] annotations presentes: ' + avecAnn);
+    }
+    return 'data: ' + JSON.stringify(patched) + '\n';
+  } catch (e) {
+    if (methode === 'tools/list') {
+      console.log('[' + TAG + '] SSE ligne data non-JSON (tools/list) : ' + line.slice(0, 150));
+    }
     return line;
   }
 }
@@ -81,7 +90,6 @@ const server = http.createServer(async (req, res) => {
   const debut = Date.now();
 
   try {
-    // Notifications GET et fermetures DELETE : tuyau direct (aucune annotation à jouer)
     if (req.method !== 'POST') {
       console.log('[' + TAG + '] ' + req.method + ' ' + req.url + ' -> n8n');
       const upstream = await fetch(url, { method: req.method, headers: cleanHeaders(req.headers) });
@@ -101,7 +109,6 @@ const server = http.createServer(async (req, res) => {
     console.log('[' + TAG + '] POST ' + req.url + ' (' + methode + ') -> n8n ' + upstream.status + ' ' + ct + ' en ' + (Date.now() - debut) + 'ms');
 
     if (ct.includes('text/event-stream')) {
-      // Réponse SSE : on transforme chaque ligne data: à la volée, sans tamponner la connexion
       res.writeHead(upstream.status, copyHeaders(upstream));
       const reader = upstream.body.getReader();
       const decoder = new TextDecoder();
@@ -120,7 +127,7 @@ const server = http.createServer(async (req, res) => {
           while ((nl = buf.indexOf('\n')) >= 0) {
             const line = buf.slice(0, nl + 1);
             buf = buf.slice(nl + 1);
-            out += /^data:/.test(line) ? patchDataLine(line) : line;
+            out += /^data:/.test(line) ? patchDataLine(line, methode) : line;
           }
           if (out) res.write(out);
         }
@@ -129,7 +136,6 @@ const server = http.createServer(async (req, res) => {
       return;
     }
 
-    // Réponse JSON (ou autre) : on lit, on patche si JSON-RPC tools/list, on renvoie
     const text = await upstream.text();
     const patched = ct.includes('json') ? patchJsonText(text) : text;
     const h = copyHeaders(upstream);
@@ -137,7 +143,7 @@ const server = http.createServer(async (req, res) => {
     res.writeHead(upstream.status, h);
     res.end(patched);
     if (methode === 'tools/list') {
-      console.log('[' + TAG + '] tools/list servi, annotations injectees: ' + (patched !== text ? 'OUI' : 'rien a injecter'));
+      console.log('[' + TAG + '] tools/list servi en JSON, annotations injectees: ' + (patched !== text ? 'OUI' : 'rien a injecter'));
     }
   } catch (err) {
     console.log('[' + TAG + '] ERREUR ' + req.method + ' ' + req.url + ' : ' + String((err && err.message) || err));
