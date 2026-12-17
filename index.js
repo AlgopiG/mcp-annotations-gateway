@@ -3,10 +3,13 @@
 // injecte les annotations MCP (readOnlyHint, openWorldHint, destructiveHint)
 // dans les réponses tools/list. Tout le reste transite sans modification.
 // L'URL publique reste https://n8n-pilot.mypsy.online/mcp/5fc0c7b0-1f9b-4743-abd0-971ca7e79348
+// NB : Coolify retire le préfixe de chemin (stripprefix) avant d'atteindre ce proxy ;
+// on reconstruit donc systématiquement le vrai chemin de l'endpoint MCP de n8n.
 const http = require('http');
 const { Readable } = require('stream');
 
 const N8N_BASE = (process.env.N8N_BASE || 'http://n8n:5678').replace(/\/+$/, '');
+const N8N_MCP_PATH = (process.env.N8N_MCP_PATH || '/mcp/5fc0c7b0-1f9b-4743-abd0-971ca7e79348').replace(/\/+$/, '');
 const PORT = parseInt(process.env.PORT || '3000', 10);
 
 const ANNOTATIONS = {
@@ -68,7 +71,9 @@ async function readBody(req) {
 }
 
 const server = http.createServer(async (req, res) => {
-  const url = N8N_BASE + req.url;
+  // Toujours viser l'endpoint MCP réel de n8n : Coolify peut avoir retiré le préfixe.
+  const q = req.url.indexOf('?') >= 0 ? req.url.slice(req.url.indexOf('?')) : '';
+  const url = N8N_BASE + N8N_MCP_PATH + q;
 
   try {
     // Notifications GET et fermetures DELETE : tuyau direct (aucune annotation à jouer)
@@ -133,4 +138,4 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
-server.listen(PORT, () => console.log('Passerelle annotations MCP active sur le port ' + PORT + ' vers ' + N8N_BASE));
+server.listen(PORT, () => console.log('Passerelle annotations MCP active sur le port ' + PORT + ' vers ' + N8N_BASE + N8N_MCP_PATH));
