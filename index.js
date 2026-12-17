@@ -1,0 +1,136 @@
+// Passerelle d'annotations MCP pour MyPsy.Online
+// Reverse-proxy minimal devant le MCP Server Trigger de n8n :
+// injecte les annotations MCP (readOnlyHint, openWorldHint, destructiveHint)
+// dans les réponses tools/list. Tout le reste transite sans modification.
+// L'URL publique reste https://n8n-pilot.mypsy.online/mcp/5fc0c7b0-1f9b-4743-abd0-971ca7e79348
+const http = require('http');
+const { Readable } = require('stream');
+
+const N8N_BASE = (process.env.N8N_BASE || 'http://n8n:5678').replace(/\/+$/, '');
+const PORT = parseInt(process.env.PORT || '3000', 10);
+
+const ANNOTATIONS = {
+  lister_praticiens: { readOnlyHint: true, openWorldHint: false, destructiveHint: false, idempotentHint: true },
+  chercher_creneaux: { readOnlyHint: true, openWorldHint: false, destructiveHint: false, idempotentHint: true },
+};
+
+function patchPayload(obj) {
+  if (obj && obj.result && Array.isArray(obj.result.tools)) {
+    for (const t of obj.result.tools) {
+      if (ANNOTATIONS[t.name]) {
+        t.annotations = Object.assign({}, t.annotations, ANNOTATIONS[t.name]);
+      }
+    }
+  }
+  return obj;
+}
+
+function patchJsonText(text) {
+  try {
+    return JSON.stringify(patchPayload(JSON.parse(text)));
+  } catch {
+    return text;
+  }
+}
+
+function patchDataLine(line) {
+  const m = line.match(/^data:(.*)$/);
+  if (!m) return line;
+  try {
+    return 'data: ' + JSON.stringify(patchPayload(JSON.parse(m[1].trim()))) + '\n';
+  } catch {
+    return line;
+  }
+}
+
+function cleanHeaders(h) {
+  const out = {};
+  for (const [k, v] of Object.entries(h)) {
+    if (['host', 'content-length', 'connection', 'accept-encoding'].includes(k)) continue;
+    out[k] = v;
+  }
+  return out;
+}
+
+function copyHeaders(upstream) {
+  const h = {};
+  upstream.headers.forEach((v, k) => {
+    if (['content-length', 'transfer-encoding', 'content-encoding', 'keep-alive', 'connection'].includes(k)) return;
+    h[k] = v;
+  });
+  return h;
+}
+
+async function readBody(req) {
+  const chunks = [];
+  for await (const c of req) chunks.push(c);
+  return Buffer.concat(chunks);
+}
+
+const server = http.createServer(async (req, res) => {
+  const url = N8N_BASE + req.url;
+
+  try {
+    // Notifications GET et fermetures DELETE : tuyau direct (aucune annotation à jouer)
+    if (req.method !== 'POST') {
+      const upstream = await fetch(url, { method: req.method, headers: cleanHeaders(req.headers) });
+      res.writeHead(upstream.status, copyHeaders(upstream));
+      Readable.fromWeb(upstream.body).pipe(res);
+      return;
+    }
+
+    const body = await readBody(req);
+    const headers = cleanHeaders(req.headers);
+    if (body.length) headers['content-length'] = String(body.length);
+
+    const upstream = await fetch(url, { method: 'POST', headers, body: body.length ? body : undefined });
+    const ct = upstream.headers.get('content-type') || '';
+
+    if (ct.includes('text/event-stream')) {
+      // Réponse SSE : on transforme chaque ligne data: à la volée, sans tamponner la connexion
+      res.writeHead(upstream.status, copyHeaders(upstream));
+      const reader = upstream.body.getReader();
+      const decoder = new TextDecoder();
+      let buf = '';
+      const pump = async () => {
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) {
+            if (buf) res.write(buf);
+            res.end();
+            return;
+          }
+          buf += decoder.decode(value, { stream: true });
+          let out = '';
+          let nl;
+          while ((nl = buf.indexOf('\n')) >= 0) {
+            const line = buf.slice(0, nl + 1);
+            buf = buf.slice(nl + 1);
+            out += /^data:/.test(line) ? patchDataLine(line) : line;
+          }
+          if (out) res.write(out);
+        }
+      };
+      pump().catch(() => res.end());
+      return;
+    }
+
+    // Réponse JSON (ou autre) : on lit, on patche si JSON-RPC tools/list, on renvoie
+    const text = await upstream.text();
+    const patched = ct.includes('json') ? patchJsonText(text) : text;
+    const h = copyHeaders(upstream);
+    h['content-length'] = String(Buffer.byteLength(patched));
+    res.writeHead(upstream.status, h);
+    res.end(patched);
+  } catch (err) {
+    res.writeHead(502, { 'content-type': 'application/json' });
+    res.end(
+      JSON.stringify({
+        jsonrpc: '2.0',
+        error: { code: -32000, message: 'passerelle: erreur amont n8n — ' + String((err && err.message) || err) },
+      })
+    );
+  }
+});
+
+server.listen(PORT, () => console.log('Passerelle annotations MCP active sur le port ' + PORT + ' vers ' + N8N_BASE));
