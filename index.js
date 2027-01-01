@@ -1,6 +1,6 @@
 // Passerelle d'annotations MCP pour MyPsy.Online (v7 : journalisation apaissee)
 // Reverse-proxy minimal devant le MCP Server Trigger de n8n :
-// injecte les annotations MCP (readOnlyHint, openWorldHint, destructiveHint)
+// injecte les annotations MCP (readOnlyHint, openWorldHint, destructiveHint, title)
 // dans les réponses tools/list. Tout le reste transite sans modification.
 // v6/v7 : les evenements SSE sont buffers jusqu'a leur ligne vide de fin,
 // les lignes data: sont recollees (le JSON peut etre etale sur plusieurs lignes),
@@ -13,8 +13,8 @@ const N8N_MCP_PATH = (process.env.N8N_MCP_PATH || '/mcp/5fc0c7b0-1f9b-4743-abd0-
 const PORT = parseInt(process.env.PORT || '3000', 10);
 
 const ANNOTATIONS = {
-  lister_praticiens: { readOnlyHint: true, openWorldHint: false, destructiveHint: false, idempotentHint: true },
-  chercher_creneaux: { readOnlyHint: true, openWorldHint: false, destructiveHint: false, idempotentHint: true },
+  lister_praticiens: { title: "Lister les praticiens MyPsy.Online", readOnlyHint: true, openWorldHint: false, destructiveHint: false, idempotentHint: true },
+  chercher_creneaux: { title: "Créneaux de téléconsultation MyPsy.Online", readOnlyHint: true, openWorldHint: false, destructiveHint: false, idempotentHint: true },
 };
 
 const TAG = 'v7';
